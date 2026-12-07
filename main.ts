@@ -2,8 +2,7 @@
 
 const { mkdirSync, readdirSync, readFileSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
-const { solveCube, verifySolution, inverseFromSolution, workUsed } = require('./baseline.cjs');
-const { createShortener } = require('./engine.cjs');
+const { solveCube, sortedEndMoves, refineFixed4, tryFixedEndMove, canContinue } = require('./baseline.cjs');
 
 const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -14,32 +13,45 @@ function writeAnswer(entry) {
   writeFileSync(join(directory, 'solution.txt'), entry.solution + '\n', 'utf8');
 }
 
-// 先写出十道题的可用解，再按固定节点预算搜索较长解。
+// 第一层：每道题连续执行 S1->S2->S3->S4（保持同 search 实例状态），先写出全套可用解，确保后半场难题不被饿死。
 const entries = readdirSync(inputDir).sort().map((id) => {
   const input = readFileSync(join(inputDir, id, 'cube.txt'), 'utf8').trim();
   const solution = solveCube(input);
   const steps = solution === '' ? 0 : solution.split(' ').length;
-  const entry = { id, input, solution, steps };
+  const entry = { id, input, solution, steps, triedEndMoves: new Map() };
   writeAnswer(entry);
   return entry;
 });
-const hard = entries.filter((entry) => entry.steps >= 18).sort((a, b) => b.steps - a.steps);
-const { phase1Work, phase2Work, setupWork } = workUsed();
-const fallbackWork = phase1Work + phase2Work + 2 * setupWork;
-// 保底搜索工作量偏高时，直接保留已经写出的全套答案。
-if (hard.length > 0 && fallbackWork <= 34000000) {
-  const shortener = createShortener();
-  // 两阶段搜索已用较多工作量时，逐步收紧随后三轴搜索的上限。
-  let budget = Math.min(shortener.nodeBudget, 35_000_000 - Math.max(0, fallbackWork - 12_000_000));
-  for (const [index, entry] of hard.entries()) {
-    const allowance = Math.floor(budget / (hard.length - index));
-    if (allowance < 4096) break;
-    const depth = Math.min(18, entry.steps - 1);
-    const { solution, nodes } = shortener.search(inverseFromSolution(entry.solution), depth, allowance);
-    budget -= nodes;
-    if (solution !== null && solution.split(' ').length < entry.steps && verifySolution(entry.input, solution)) {
-      entry.solution = solution;
-      writeAnswer(entry);
+
+// 第二层：在剩余 30M 公共工作量内，按步数从大到小对 >=18 步题执行固定首/末步续搜（420k/步）。
+const hard = entries.filter((entry) => entry.steps >= 18).sort((a, b) => b.steps - a.steps || a.id.localeCompare(b.id));
+for (const entry of hard) {
+  if (!canContinue()) break;
+  const improved = refineFixed4(entry.input, entry.solution, entry.triedEndMoves);
+  const improvedSteps = improved === '' ? 0 : improved.split(' ').length;
+  if (improvedSteps < entry.steps) {
+    entry.solution = improved;
+    entry.steps = improvedSteps;
+    writeAnswer(entry);
+  }
+}
+
+// 第三层：对仍 >=18 步的题，按 6 方向 Phase-1 剪枝下界升序排列 18 个末步并轮询搜索（65k/步），优先突破最浅分支。
+const stillHard = entries.filter((entry) => entry.steps >= 18).sort((a, b) => b.steps - a.steps || a.id.localeCompare(b.id));
+if (stillHard.length > 0 && canContinue()) {
+  const ranked = stillHard.map((entry) => ({ entry, moves: sortedEndMoves(entry.input) }));
+  for (let rank = 0; rank < 18 && canContinue(); rank++) {
+    for (const item of ranked) {
+      if (!canContinue()) break;
+      if (item.entry.steps < 18) continue;
+      const move = item.moves[rank];
+      if (item.entry.triedEndMoves.get(move) === item.entry.steps) continue;
+      const cand = tryFixedEndMove(item.entry.input, move, item.entry.steps, 65000);
+      if (cand !== null) {
+        item.entry.solution = cand;
+        item.entry.steps = cand.split(' ').length;
+        writeAnswer(item.entry);
+      }
     }
   }
 }

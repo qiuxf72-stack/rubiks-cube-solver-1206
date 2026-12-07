@@ -1400,6 +1400,29 @@ var min2phase = (function() {
 			CubieCube.EdgeMult(moveCube[move], cube, shifted);
 			return shifted.toFaceCube();
 		},
+		// 计算左乘固定末步后 6 个搜索方向的 Phase-1 剪枝下界评分（越小越容易浅层进入二阶段）
+		leftTurnScore: function(facelets, move) {
+			const cube = new CubieCube();
+			const shifted = new CubieCube();
+			const coord = new CoordCube();
+			const inv = new CubieCube();
+			cube.fromFacelet(facelets);
+			CubieCube.CornMult(moveCube[move], cube, shifted);
+			CubieCube.EdgeMult(moveCube[move], cube, shifted);
+			let minPrun = 99;
+			let sumPrun = 0;
+			for (let i = 0; i < 6; i++) {
+				coord.setWithPrun(shifted, 20);
+				if (coord.prun < minPrun) minPrun = coord.prun;
+				sumPrun += coord.prun;
+				shifted.URFConjugate();
+				if (i === 2) {
+					inv.invFrom(shifted);
+					shifted.init(inv.ca, inv.ea);
+				}
+			}
+			return minPrun * 100 + sumPrun;
+		},
 		solve: function(facelet) {
 			return new Search().solution(facelet);
 		},
@@ -1517,6 +1540,57 @@ function mirrorMove(move) {
 
 const faceOrder = 'URFDLB';
 
+// 按 6 方向 Phase-1 剪枝下界升序排列 18 个固定末步（保持确定性）
+function sortedEndMoves(facelets) {
+  ensureInit();
+  const list = [];
+  let idx = 0;
+  for (const face of 'URFDLB') {
+    for (const suffix of ['', '2', "'"]) {
+      const move = face + suffix;
+      list.push({ move, score: min2phase.leftTurnScore(facelets, idx), idx });
+      idx++;
+    }
+  }
+  list.sort((a, b) => a.score - b.score || a.idx - b.idx);
+  return list.map((item) => item.move);
+}
+
+// 第二层续搜：对单题执行固定首/末步（420k/步），并记录已尝试的末步及对应目标步数
+function refineFixed4(facelet, currentBest, triedEndMoves) {
+  const f = (facelet || '').trim();
+  let best = currentBest;
+  let bestLen = countMoves(best);
+  if (bestLen < 18 || !canContinue()) return best;
+  const current = best.split(' ');
+  const first = current[0];
+  const last = current[current.length - 1];
+  const trials = [[first, false], [last, true], [otherQuarterTurn(first), false], [otherQuarterTurn(last), true]];
+  for (const [move, atEnd] of trials) {
+    if (!canContinue()) return best;
+    const candidate = searchWithFixedMove(f, move, atEnd, bestLen, 420000);
+    if (atEnd) triedEndMoves.set(move, bestLen);
+    if (candidate !== null && countMoves(candidate) < bestLen && verifySolution(f, candidate)) {
+      best = candidate;
+      bestLen = countMoves(candidate);
+    }
+    if (bestLen < 18) break;
+  }
+  return best;
+}
+
+// 第三层续搜：在剩余公共工作量预算内尝试指定固定末步（65k/步）
+function tryFixedEndMove(facelet, move, bestLen, nodeBudget) {
+  if (!canContinue()) return null;
+  const f = (facelet || '').trim();
+  const candidate = searchWithFixedMove(f, move, true, bestLen, nodeBudget);
+  if (candidate !== null && countMoves(candidate) < bestLen && verifySolution(f, candidate)) {
+    return candidate;
+  }
+  return null;
+}
+
+
 // 固定一个首步或末步，在缩小后的问题上搜索短于已有解的路径。
 function searchWithFixedMove(facelets, move, atEnd, bestLen, nodeBudget) {
   const face = move[0];
@@ -1612,45 +1686,11 @@ function solveCube(facelet) {
     }
   }
 
-  // 同一末步、同一目标长度已搜索过更大的节点额度时，跳过重复分支。
-  const triedEndMoves = new Map();
-  if (bestLen >= 18 && canContinue()) {
-    const current = best.split(' ');
-    const first = current[0];
-    const last = current[current.length - 1];
-    const trials = [[first, false], [last, true], [otherQuarterTurn(first), false], [otherQuarterTurn(last), true]];
-    for (const [move, atEnd] of trials) {
-      if (!canContinue()) return best;
-      const candidate = searchWithFixedMove(f, move, atEnd, bestLen, 420000);
-      if (atEnd) triedEndMoves.set(move, bestLen);
-      if (candidate !== null && countMoves(candidate) < bestLen && verifySolution(f, candidate)) {
-        best = candidate;
-        bestLen = countMoves(candidate);
-      }
-      if (bestLen < 18) break;
-    }
-  }
-
-  // 枚举所有合法末步。每个分支用同样的小节点预算，避免单一长搜索拖慢整套。
-  if (bestLen >= 18 && canContinue()) {
-    for (const face of 'URFDLB') {
-      for (const suffix of ['', '2', "'"]) {
-        if (!canContinue()) return best;
-        const move = face + suffix;
-        if (triedEndMoves.get(move) === bestLen) continue;
-        const candidate = searchWithFixedMove(f, move, true, bestLen, 65000);
-        if (candidate !== null && countMoves(candidate) < bestLen && verifySolution(f, candidate)) {
-          best = candidate;
-          bestLen = countMoves(candidate);
-        }
-        if (bestLen < 18) return best;
-      }
-    }
-  }
+  // S5/S6 移至第二、三层按难题优先与固定末步剪枝下界排序执行，避免前序题目耗尽 30M 公共预算饿死后续难题。
 
   return best;
 }
 
-module.exports = { solveCube, verifySolution, inverseFromSolution: min2phase.fromScramble, workUsed: () => ({ phase1Work, phase2Work, setupWork }) };
+module.exports = { solveCube, verifySolution, inverseFromSolution: min2phase.fromScramble, sortedEndMoves, refineFixed4, tryFixedEndMove, canContinue, workUsed: () => ({ phase1Work, phase2Work, setupWork }) };
 
 
