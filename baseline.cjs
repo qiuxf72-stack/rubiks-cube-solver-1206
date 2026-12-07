@@ -1488,6 +1488,11 @@ const PROBE_MAX_INITIAL = 200000;
 const PROBE_MIN_SEARCH = 16000;
 const NEXT_ROUNDS = 1;
 const NEXT_PROBE_BUDGET = 8000;
+const OPTIONAL_WORK_LIMIT = 30_000_000;
+
+function canContinue() {
+  return phase1Work + phase2Work + 2 * setupWork < OPTIONAL_WORK_LIMIT;
+}
 
 const mirrorFace = { U: 'U', R: 'L', F: 'F', D: 'D', L: 'R', B: 'B' };
 
@@ -1568,7 +1573,7 @@ function solveCube(facelet) {
   let bestLen = countMoves(best);
 
   // 第二阶段：确定性追加 next() 缩短轮次，只采纳严格更短且通过回放验证的解
-  for (let r = 0; r < NEXT_ROUNDS && bestLen >= 18; r++) {
+  for (let r = 0; r < NEXT_ROUNDS && bestLen >= 18 && canContinue(); r++) {
     const rawNext = search.next(NEXT_PROBE_BUDGET, 0, 0);
     if (!rawNext || rawNext.startsWith('Error')) break;
     const cand = normalizeMoves(rawNext);
@@ -1580,7 +1585,7 @@ function solveCube(facelet) {
   }
 
   // 继续原搜索顺序，保护已有解，并限制额外展开的一阶段节点数。
-  if (bestLen >= 19) {
+  if (bestLen >= 19 && canContinue()) {
     search.remainingPhase1Nodes = 2000000;
     const extra = search.next(32000, 4000, 0);
     if (!extra.startsWith('Error')) {
@@ -1593,7 +1598,7 @@ function solveCube(facelet) {
   }
 
   // 左右镜像可改变搜索顺序。镜像里的顺逆时针相反，半转保持不变。
-  if (bestLen >= 19) {
+  if (bestLen >= 19 && canContinue()) {
     const mirrored = mirrorFacelets(f);
     const alternate = new min2phase.Search();
     alternate.remainingPhase1Nodes = 1300000;
@@ -1602,17 +1607,22 @@ function solveCube(facelet) {
       const candidate = normalizeMoves(raw).split(' ').map(mirrorMove).join(' ');
       if (countMoves(candidate) < bestLen && verifySolution(f, candidate)) {
         best = candidate;
+        bestLen = countMoves(candidate);
       }
     }
   }
 
-  if (bestLen >= 18) {
+  // 同一末步、同一目标长度已搜索过更大的节点额度时，跳过重复分支。
+  const triedEndMoves = new Map();
+  if (bestLen >= 18 && canContinue()) {
     const current = best.split(' ');
     const first = current[0];
     const last = current[current.length - 1];
     const trials = [[first, false], [last, true], [otherQuarterTurn(first), false], [otherQuarterTurn(last), true]];
     for (const [move, atEnd] of trials) {
+      if (!canContinue()) return best;
       const candidate = searchWithFixedMove(f, move, atEnd, bestLen, 420000);
+      if (atEnd) triedEndMoves.set(move, bestLen);
       if (candidate !== null && countMoves(candidate) < bestLen && verifySolution(f, candidate)) {
         best = candidate;
         bestLen = countMoves(candidate);
@@ -1622,10 +1632,13 @@ function solveCube(facelet) {
   }
 
   // 枚举所有合法末步。每个分支用同样的小节点预算，避免单一长搜索拖慢整套。
-  if (bestLen >= 18) {
+  if (bestLen >= 18 && canContinue()) {
     for (const face of 'URFDLB') {
       for (const suffix of ['', '2', "'"]) {
-        const candidate = searchWithFixedMove(f, face + suffix, true, bestLen, 65000);
+        if (!canContinue()) return best;
+        const move = face + suffix;
+        if (triedEndMoves.get(move) === bestLen) continue;
+        const candidate = searchWithFixedMove(f, move, true, bestLen, 65000);
         if (candidate !== null && countMoves(candidate) < bestLen && verifySolution(f, candidate)) {
           best = candidate;
           bestLen = countMoves(candidate);

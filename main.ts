@@ -29,7 +29,8 @@ const fallbackWork = phase1Work + phase2Work + 2 * setupWork;
 // 保底搜索工作量偏高时，直接保留已经写出的全套答案。
 if (hard.length > 0 && fallbackWork <= 34000000) {
   const shortener = createShortener();
-  let budget = shortener.nodeBudget;
+  // 两阶段搜索已用较多工作量时，逐步收紧随后三轴搜索的上限。
+  let budget = Math.min(shortener.nodeBudget, 35_000_000 - Math.max(0, fallbackWork - 12_000_000));
   for (const [index, entry] of hard.entries()) {
     const allowance = Math.floor(budget / (hard.length - index));
     if (allowance < 4096) break;
